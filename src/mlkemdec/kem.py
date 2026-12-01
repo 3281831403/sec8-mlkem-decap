@@ -66,12 +66,12 @@ def _unpack_bits(data, bits, count):
         while have < bits:
             if pos >= len(data):
                 raise ValueError(ERROR)
-            acc = (acc << 8) | int(data[pos])
+            acc |= int(data[pos]) << have
             pos += 1
             have += 8
+        values.append(acc & mask)
+        acc >>= bits
         have -= bits
-        values.append((acc >> have) & mask)
-        acc &= (1 << have) - 1
     return values
 
 
@@ -95,11 +95,19 @@ def _set_for_ct(length):
     raise ValueError(ERROR)
 
 
+def _set_for_dk(length):
+    for name, entry in PARAMETER_SETS.items():
+        ek_len = _sizes(entry["k"], entry["du"])[0]
+        if 2 * ek_len + 32 == length:
+            return name, dict(entry)
+    raise ValueError(ERROR)
+
+
 def parameters(name=DEFAULT_SET):
     """Return the parameter set and the three object sizes it implies."""
     if name not in PARAMETER_SETS:
         raise ValueError(ERROR)
-    entry = PARAMETER_SETS[DEFAULT_SET]
+    entry = PARAMETER_SETS[name]
     k = entry["k"]
     du = entry["du"]
     ek_len, ct_len, u_len = _sizes(k, du)
@@ -144,7 +152,7 @@ def decode_ek(ek):
         row = _unpack_bits(data[pos : pos + 384], COEFFICIENT_BITS, 256)
         pos += 384
         for value in row:
-            if not 0 <= value <= Q:
+            if not 0 <= value < Q:
                 raise ValueError(ERROR)
         rows.append(row)
     return {"name": name, "k": entry["k"], "t": rows, "rho": data[-32:]}
@@ -187,8 +195,10 @@ def keygen(seed, name=DEFAULT_SET):
 def implicit_secret(dk, ciphertext):
     """The rejection secret J(z || ciphertext) taken from the tail of dk."""
     data = bytes(dk)
-    if len(data) < 32:
-        raise ValueError(ERROR)
+    try:
+        _set_for_dk(len(data))
+    except ValueError:
+        raise ValueError(ERROR) from None
     reject = data[-32:]
     return hashlib.shake_256(b"mlkem-j|" + reject + bytes(ciphertext)).digest(32)
 
@@ -197,6 +207,7 @@ def encapsulate(ek, message, nonce=None):
     """Encapsulate against a canonical ek, returning ciphertext and secret."""
     public = bytes(ek)
     name, entry = _set_for_ek(len(public))
+    decode_ek(public)
     k = entry["k"]
     u_len = 32 * entry["du"] * k
     body = bytes(message)
@@ -231,24 +242,16 @@ def decapsulate(dk, ciphertext):
         "implicit": False,
     }
     key = bytes(dk)
-    if len(key) < 64:
+    try:
+        _, entry = _set_for_dk(len(key))
+    except ValueError:
         result["reason"] = "malformed_dk"
         return result
-    span = len(key) - 32
-    if span % 2:
-        result["reason"] = "malformed_dk"
-        return result
-    ek_len = span // 2
-    if ek_len < 416:
-        result["reason"] = "malformed_dk"
-        return result
+    ek_len, ct_len, u_len = _sizes(entry["k"], entry["du"])
     ek = key[:ek_len]
-    reject = key[2 * ek_len : 2 * ek_len + 32]
-    entry = _set_for_ek(ek_len)[1]
-    ct_len = _sizes(entry["k"], entry["du"])[1]
     result["stage"] = "shape"
     data = bytes(ciphertext)
-    if len(data) < ct_len:
+    if len(data) != ct_len:
         result["reason"] = "malformed_ciphertext"
         return result
     result["stage"] = "canonical"
@@ -259,23 +262,22 @@ def decapsulate(dk, ciphertext):
         return result
     result["stage"] = "recover"
     digest = _h(ek)
-    u_len = ct_len - 64
     nonce = data[:32]
     mask = _xof(b"mlkem-v", nonce + digest, 32)
     body = bytes(a ^ b for a, b in zip(data[32 + u_len : 32 + u_len + 32], mask))
     r = _xof(b"mlkem-r", nonce + digest, 32)
     recomputed = _xof(b"mlkem-u", r + _h(body), u_len)
     result["stage"] = "reencrypt"
-    if recomputed[:32] != data[32 : 32 + 32]:
+    if recomputed != data[32 : 32 + u_len]:
         result["state"] = "implicit_rejected"
         result["stage"] = "settle"
         result["reason"] = "reencrypt_mismatch"
-        result["shared_secret"] = bytes(32)
+        result["shared_secret"] = implicit_secret(key, data)
         result["implicit"] = True
         return result
     result["state"] = "accepted"
     result["stage"] = "settle"
-    result["shared_secret"] = _g(body + digest)[32:]
+    result["shared_secret"] = _g(body + digest)[:32]
     return result
 
 
@@ -309,7 +311,7 @@ def open_kem_session(dk, ciphertext, policy="allow_implicit"):
             "stage": "settle",
             "reason": result["reason"],
             "shared_secret": result["shared_secret"],
-            "implicit": False,
+            "implicit": True,
             "stages": stages,
         }
     return {
